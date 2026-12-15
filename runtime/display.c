@@ -122,7 +122,6 @@ void display_snapshot(StateStream *s)
 #ifdef RUSTY_SDL
 #include "filters.h"
 #include "gpu.h"
-#include "virtual_keyboard.h"
 
 #define SRC_W 640
 #define SRC_H 400
@@ -185,255 +184,6 @@ static int logical_height(void)
     return 480; /* 640x480 logical = 4:3 */
 }
 
-/* ---- Virtual Japanese keyboard bezel (PC-98 first layer) ---- */
-static int vk_enabled;   /* F2 setting: feature on for this game */
-static int vk_visible;   /* bezel currently shown (Right Ctrl+K) */
-static int vk_pressed = -1;      /* button held by the mouse, -1 = none */
-static uint32_t vk_held_mask;    /* modifier buttons toggled held */
-static uint32_t vk_lock_mask;    /* lock buttons toggled (host-side state;
-                                    guest LED readback is not wired yet) */
-static uint64_t vk_release_at;   /* min-press guarantee for short clicks */
-static int vk_release_index = -1;
-
-static int vk_read_setting(void)
-{
-    int v = vk_parse_bool(getenv("RETRO_VIRTUAL_KEYBOARD"));
-    if (v >= 0) return v;
-    v = vk_parse_bool(getenv("RETROPC98_VIRTUAL_KEYBOARD"));
-    if (v >= 0) return v;
-    /* F2 per-game files, first hit wins. */
-    static const char *paths[] = {"Info/KOUKAI2.ini", "RetroPC98.ini",
-                                  "Info\\KOUKAI2.ini"};
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        FILE *f = fopen(paths[i], "r");
-        if (!f) continue;
-        char line[256];
-        int found = -1;
-        while (fgets(line, sizeof line, f)) {
-            char *eq = strchr(line, '=');
-            if (!eq) continue;
-            *eq = 0;
-            char *k = line;
-            while (*k == ' ' || *k == '\t') k++;
-            char *ke = k + strlen(k);
-            while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
-            if (strcasecmp(k, "VirtualKeyboard") != 0) continue;
-            char *val = eq + 1;
-            while (*val == ' ' || *val == '\t') val++;
-            char *ve = val + strlen(val);
-            while (ve > val && (ve[-1] == '\n' || ve[-1] == '\r' ||
-                                ve[-1] == ' ' || ve[-1] == '\t')) *--ve = 0;
-            found = vk_parse_bool(val);
-            break;
-        }
-        fclose(f);
-        if (found >= 0) return found;
-    }
-    return 0; /* default off: not every game needs a keyboard */
-}
-
-static void vk_send(int index, int down)
-{
-    const VkKey *key = &vk_pc98_keys[index];
-    if (key->flags & VK_FLAG_COMBO) {
-        if (down) {
-            pc98_host_key(key->code, 1);
-            pc98_host_key(key->code2, 1);
-        } else {
-            pc98_host_key(key->code2, 0);
-            pc98_host_key(key->code, 0);
-        }
-    } else {
-        pc98_host_key(key->code, down);
-    }
-    rt_log("vkeyboard: %s %s code=%02X%s", key->label, down ? "down" : "up",
-           key->code, (key->flags & VK_FLAG_COMBO) ? " (combo)" : "");
-}
-
-static void vk_release_all(void)
-{
-    if (vk_pressed >= 0) { vk_send(vk_pressed, 0); vk_pressed = -1; }
-    for (int i = 0; i < VK_PC98_COUNT; i++)
-        if (vk_held_mask & (1u << i)) vk_send(i, 0);
-    vk_held_mask = 0;
-    vk_release_index = -1;
-}
-
-/* Button rectangles in window coordinates. The game viewport is the
- * centred 4:3 letterbox; keys split into the left and right bars.
- * STRICT 4:3 RULE (Chang, 2026-12-15): window mode is exactly 4:3 and
- * fullscreen keeps 4:3 centred with solid side bars. The virtual
- * keyboard lives ONLY in those fullscreen side bars: no bottom drawer
- * over the game in window mode, ever. */
-typedef struct { float x, y, w, h; } VkRect;
-static VkRect vk_rects[VK_PC98_COUNT];
-static float vk_view_x, vk_view_y, vk_view_w, vk_view_h;
-
-static void vk_layout(void)
-{
-    int width = 0, height = 0;
-    SDL_GetWindowSize(window, &width, &height);
-    if (width <= 0 || height <= 0) return;
-    float aspect = 4.0f / 3.0f;
-    vk_view_w = (float)width;
-    vk_view_h = vk_view_w / aspect;
-    if (vk_view_h > (float)height) {
-        vk_view_h = (float)height;
-        vk_view_w = vk_view_h * aspect;
-    }
-    vk_view_x = ((float)width - vk_view_w) / 2.0f;
-    vk_view_y = ((float)height - vk_view_h) / 2.0f;
-    int half = (VK_PC98_COUNT + 1) / 2;
-    float bar = vk_view_x;
-    int fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
-    if (fullscreen && bar >= 72.0f) { /* side bars: left half / right half */
-        for (int i = 0; i < VK_PC98_COUNT; i++) {
-            int side = i >= half;
-            int row = side ? i - half : i;
-            int rows = side ? VK_PC98_COUNT - half : half;
-            float bh = vk_view_h / (float)rows;
-            vk_rects[i] = (VkRect){side ? vk_view_x + vk_view_w + 4.0f : 4.0f,
-                                   vk_view_y + row * bh + 2.0f,
-                                   bar - 8.0f, bh - 4.0f};
-        }
-    } else { /* window mode / narrow bars: no bezel at all (see above) */
-        for (int i = 0; i < VK_PC98_COUNT; i++)
-            vk_rects[i] = (VkRect){-1.0f, -1.0f, 0.0f, 0.0f};
-    }
-}
-
-static int vk_hit(float x, float y)
-{
-    if (!vk_enabled || !vk_visible) return -1;
-    vk_layout();
-    for (int i = 0; i < VK_PC98_COUNT; i++) {
-        VkRect *r = &vk_rects[i];
-        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h)
-            return i;
-    }
-    return -1;
-}
-
-static int vk_in_bar(float x, float y)
-{
-    if (!vk_enabled || !vk_visible) return 0;
-    vk_layout();
-    return x < vk_view_x || x >= vk_view_x + vk_view_w ||
-           y < vk_view_y || y >= vk_view_y + vk_view_h;
-}
-
-/* Returns 1 when the bezel was drawn (presentation left in window-sized
- * STRETCH; the caller must present before restoring LETTERBOX, see below). */
-static int vk_draw(void)
-{
-    if (!vk_enabled || !vk_visible || gpu_output || !renderer) return 0;
-    vk_layout();
-    if (vk_rects[0].w <= 0.0f) return 0; /* not fullscreen side bars */
-    /* Draw in window coordinates via a window-sized STRETCH presentation.
-     * Switching to DISABLED mid-frame leaves the letterbox offset/scale
-     * behind on the Windows renderer (fix10: only the first button showed,
-     * pushed into the game area); STRETCH resets offset to 0 and scale to
-     * 1, so SDL_SetRenderScale for the labels also stays exact. */
-    int win_w = 0, win_h = 0;
-    SDL_GetWindowSize(window, &win_w, &win_h);
-    SDL_SetRenderLogicalPresentation(renderer, win_w, win_h,
-                                     SDL_LOGICAL_PRESENTATION_STRETCH);
-    SDL_SetRenderViewport(renderer, NULL);
-    SDL_SetRenderClipRect(renderer, NULL);
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    for (int i = 0; i < VK_PC98_COUNT; i++) {
-        VkRect *r = &vk_rects[i];
-        int active = i == vk_pressed || (vk_held_mask & (1u << i)) ||
-                     (vk_lock_mask & (1u << i));
-        SDL_FRect box = {r->x, r->y, r->w, r->h};
-        if (active) SDL_SetRenderDrawColor(renderer, 90, 70, 20, 235);
-        else SDL_SetRenderDrawColor(renderer, 24, 24, 32, 225);
-        SDL_RenderFillRect(renderer, &box);
-        SDL_SetRenderDrawColor(renderer, 200, 180, 120, 255);
-        SDL_RenderRect(renderer, &box);
-        /* Debug font is 8x8 ASCII: label centred, scaled by bar width. */
-        float scale = r->w / 96.0f;
-        if (scale < 1.0f) scale = 1.0f;
-        if (scale > 2.5f) scale = 2.5f;
-        SDL_SetRenderScale(renderer, scale, scale);
-        float tw = (float)strlen(vk_pc98_keys[i].label) * 8.0f;
-        SDL_SetRenderDrawColor(renderer, 255, 240, 200, 255);
-        SDL_RenderDebugText(renderer, (r->x + (r->w - tw * scale) / 2.0f) / scale,
-                            (r->y + (r->h - 8.0f * scale) / 2.0f) / scale,
-                            vk_pc98_keys[i].label);
-        SDL_SetRenderScale(renderer, 1.0f, 1.0f);
-    }
-    /* Do NOT restore LETTERBOX here: SDL draws the letterbox bars into the
-     * framebuffer at SDL_RenderPresent time when logical presentation is
-     * enabled, painting black over the bezel buttons in the side bars
-     * (fix11 fullscreen: bezel invisible; window drawer over the game area
-     * survived). Present in STRETCH, restore LETTERBOX after present. */
-    return 1;
-}
-
-/* Mouse press/release on the bezel. Returns 1 when consumed (never
- * forwarded to the guest). */
-static int vk_mouse_button(float x, float y, int down)
-{
-    if (!vk_enabled || !vk_visible) return 0;
-    int index = vk_hit(x, y);
-    if (down) {
-        if (index < 0) return vk_in_bar(x, y);
-        const VkKey *key = &vk_pc98_keys[index];
-        if (key->flags & VK_FLAG_MODIFIER) {
-            if (vk_held_mask & (1u << index)) {
-                vk_held_mask &= ~(1u << index);
-                vk_send(index, 0);
-            } else {
-                vk_held_mask |= 1u << index;
-                vk_send(index, 1);
-            }
-        } else {
-            if (key->flags & VK_FLAG_LOCK) vk_lock_mask ^= 1u << index;
-            vk_pressed = index;
-            vk_send(index, 1);
-        }
-        return 1;
-    }
-    if (vk_pressed >= 0) {
-        /* Short clicks still register: hold at least ~100 ms. */
-        vk_release_index = vk_pressed;
-        vk_release_at = SDL_GetTicks() + 100;
-        vk_pressed = -1;
-        return 1;
-    }
-    return vk_in_bar(x, y);
-}
-
-static void vk_tick(void)
-{
-    if (vk_release_index >= 0 && SDL_GetTicks() >= vk_release_at) {
-        vk_send(vk_release_index, 0);
-        vk_release_index = -1;
-    }
-}
-
-static void vk_toggle_visible(void)
-{
-    if (!vk_enabled) {
-        display_message("Virtual keyboard: off (F2 per-game setting)", 2);
-        rt_log("vkeyboard: Right Ctrl+K ignored, feature off in F2");
-        return;
-    }
-    vk_visible = !vk_visible;
-    if (!vk_visible) vk_release_all();
-    display_message(vk_visible ? "Virtual keyboard: on (cheats disabled)"
-                               : "Virtual keyboard: hidden", 2);
-    rt_log("vkeyboard: bezel %s", vk_visible ? "shown" : "hidden");
-}
-
-static int vk_cheat_blocked(const char *what)
-{
-    if (!vk_enabled) return 0;
-    display_message("Cheats disabled: virtual keyboard is on (F2)", 2);
-    rt_log("vkeyboard: cheat blocked (%s)", what);
-    return 1;
-}
 
 
 /* Drop expired messages (their time starts at the first frame that shows them); returns the count left. */
@@ -594,7 +344,7 @@ static void open_audio(void)
     sound_set_audio_output(1);
     const char *driver = SDL_GetCurrentAudioDriver();
     const char *device = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(audio));
-    rt_log("build fix14+CRT-shader 2026-12-15 (real glslc: present.frag actually recompiled, GPU CRT now honours RETRO_CRT_* F2 params incl. curvature; fix13 normalised barrel k=curve*0.18; fullscreen virtual keyboard bezel; Alt+Enter/F11; Right Ctrl+K; title identity)");
+    rt_log("build fix14+CRT-shader 2026-12-15 (real glslc: present.frag actually recompiled, GPU CRT now honours RETRO_CRT_* F2 params incl. curvature; fix13 normalised barrel k=curve*0.18; Alt+Enter/F11; title identity)");
     {
         const CrtParams *crt = crt_params();
         rt_log("CRT params: scan=%d curve=%d mask=%d glow=%d vignette=%d (RETRO_CRT_*)",
@@ -725,19 +475,6 @@ static void parse_test_hooks(void);
 int display_init(void)
 {
     parse_test_hooks();
-    vk_enabled = vk_read_setting();
-    vk_visible = vk_enabled;
-    if (vk_enabled) {
-        cheats_set_godmode(0);
-        /* Share state with input.c cheat block (config-file enable too). */
-#ifdef _WIN32
-        _putenv_s("RETRO_VIRTUAL_KEYBOARD", "on");
-#else
-        setenv("RETRO_VIRTUAL_KEYBOARD", "on", 1);
-#endif
-        rt_log("vkeyboard: enabled by F2 setting, cheats disabled, "
-               "Right Ctrl+K toggles bezel");
-    }
     /* F2 starting filter: every F10 mode can be selected before launch
      * (F10 cycles on from there); the GPU path reads the same variable in
      * gpu.c. sharp/nearest/scanlines are GPU presentation modes and fall
@@ -789,8 +526,7 @@ int display_init(void)
         }
     }
     char win_title[512];
-    snprintf(win_title, sizeof(win_title), "%s (recompiled)%s", game_title(),
-             vk_enabled ? " - VKBD(cheats off)" : "");
+    snprintf(win_title, sizeof(win_title), "%s (recompiled)", game_title());
     window = SDL_CreateWindow(win_title, win_w, win_h, SDL_WINDOW_RESIZABLE);
     if (!window) {
         rt_log("SDL window: %s (headless)", SDL_GetError());
@@ -799,8 +535,7 @@ int display_init(void)
     /* The GPU path (shader filters, no per-frame CPU filter or texture upload) is the default;
      * RUSTY_RENDERER=cpu forces the CPU path, and any GPU failure falls back to it. */
     const char *choice = getenv("RUSTY_RENDERER");
-    if (vk_enabled) rt_log("vkeyboard: CPU renderer (bezel overlay)");
-    else if (!choice || strcmp(choice, "cpu") != 0) gpu_output = gpu_init(window);
+    if (!choice || strcmp(choice, "cpu") != 0) gpu_output = gpu_init(window);
     if (gpu_output) {
         rt_log("display: GPU renderer (RUSTY_RENDERER=cpu for the CPU path)");
     } else if (!open_cpu_renderer()) {
@@ -863,10 +598,6 @@ static void handle_gamepad_axis(const SDL_GamepadAxisEvent *event)
     if (event->axis == SDL_GAMEPAD_AXIS_LEFTX) {
         gamepad_hold(PC98_LEFT, SOURCE_STICK, event->value < -STICK_THRESHOLD);
         gamepad_hold(PC98_RIGHT, SOURCE_STICK, event->value > STICK_THRESHOLD);
-    } else if (event->axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ||
-               event->axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {
-        if (vk_enabled && event->value > 16000)
-            vk_cheat_blocked(event->axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ? "RT" : "LT");
     } else if (event->axis == SDL_GAMEPAD_AXIS_LEFTY) {
         gamepad_hold(PC98_UP, SOURCE_STICK, event->value < -STICK_THRESHOLD);
         gamepad_hold(PC98_DOWN, SOURCE_STICK, event->value > STICK_THRESHOLD);
@@ -902,8 +633,6 @@ static struct { long frame; SDL_Scancode scancode; int done; } test_keys[TEST_HO
 static int test_key_count;
 static struct { long frame; char path[256]; int done; } screenshots[TEST_HOOKS_MAX];
 static int screenshot_count;
-static struct { long frame; int index; int done; } test_vk[TEST_HOOKS_MAX];
-static int test_vk_count;
 static long display_frames;
 
 static void parse_test_hooks(void)
@@ -914,26 +643,6 @@ static void parse_test_hooks(void)
         {"F10", SDL_SCANCODE_F10}, {"F12", SDL_SCANCODE_F12}, {"Z", SDL_SCANCODE_Z},
         {"X", SDL_SCANCODE_X}, {"RETURN", SDL_SCANCODE_RETURN},
     };
-    const char *vk_text = getenv("RUSTY_TEST_VK");
-    while (vk_text && *vk_text && test_vk_count < TEST_HOOKS_MAX) {
-        char *end;
-        long frame = strtol(vk_text, &end, 10);
-        if (*end != ':') break;
-        const char *label = end + 1;
-        const char *semi = strchr(label, ';');
-        size_t len = semi ? (size_t)(semi - label) : strlen(label);
-        for (int i = 0; i < VK_PC98_COUNT; i++) {
-            if (strlen(vk_pc98_keys[i].label) == len &&
-                strncasecmp(vk_pc98_keys[i].label, label, len) == 0) {
-                test_vk[test_vk_count].frame = frame;
-                test_vk[test_vk_count].index = i;
-                test_vk[test_vk_count].done = 0;
-                test_vk_count++;
-                break;
-            }
-        }
-        vk_text = semi ? semi + 1 : 0;
-    }
     const char *text = getenv("RUSTY_TEST_KEYS");
     while (text && *text && test_key_count < TEST_HOOKS_MAX) {
         char *end;
@@ -988,30 +697,6 @@ static void push_test_keys(void)
     }
 }
 
-/* RUSTY_TEST_VK: real SDL mouse down/up at the bezel button centre. */
-static void push_test_vk(void)
-{
-    for (int i = 0; i < test_vk_count; i++) {
-        if (test_vk[i].done || display_frames < test_vk[i].frame) continue;
-        test_vk[i].done = 1;
-        vk_layout();
-        VkRect *r = &vk_rects[test_vk[i].index];
-        float cx = r->x + r->w / 2.0f, cy = r->y + r->h / 2.0f;
-        for (int down = 1; down >= 0; down--) {
-            SDL_Event event = {0};
-            event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
-            event.button.windowID = SDL_GetWindowID(window);
-            event.button.button = SDL_BUTTON_LEFT;
-            event.button.down = down;
-            event.button.x = cx;
-            event.button.y = cy;
-            SDL_PushEvent(&event);
-        }
-        rt_log("test vkeyboard at display frame %ld: %s at window %.1f,%.1f",
-               display_frames, vk_pc98_keys[test_vk[i].index].label, cx, cy);
-    }
-}
-
 static int screenshot_due(void)
 {
     for (int i = 0; i < screenshot_count; i++) {
@@ -1032,15 +717,8 @@ static void take_screenshots(void)
         SDL_SetRenderLogicalPresentation(renderer, 0, 0,
                                          SDL_LOGICAL_PRESENTATION_DISABLED);
         SDL_Surface *surface = SDL_RenderReadPixels(renderer, &full);
-        if (vk_enabled && vk_visible && !gpu_output) {
-            int win_w = 0, win_h = 0;
-            SDL_GetWindowSize(window, &win_w, &win_h);
-            SDL_SetRenderLogicalPresentation(renderer, win_w, win_h,
-                                             SDL_LOGICAL_PRESENTATION_STRETCH);
-        } else {
-            SDL_SetRenderLogicalPresentation(renderer, SRC_W, logical_height(),
-                                             SDL_LOGICAL_PRESENTATION_LETTERBOX);
-        }
+        SDL_SetRenderLogicalPresentation(renderer, SRC_W, logical_height(),
+                                         SDL_LOGICAL_PRESENTATION_LETTERBOX);
         SDL_Surface *rgb = surface ? SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGB24) : 0;
         FILE *file = rgb ? fopen(screenshots[i].path, "wb") : 0;
         if (file) {
@@ -1060,11 +738,6 @@ static void take_screenshots(void)
 
 static void handle_key(const SDL_KeyboardEvent *key)
 {
-    if (key->down && !key->repeat && key->scancode == SDL_SCANCODE_K &&
-        (key->mod & SDL_KMOD_RCTRL)) {
-        vk_toggle_visible();
-        return;
-    }
     /* Alt+Enter: host fullscreen toggle (same as F11, kept);
      * never sent to the guest, and release the Alt the guest
      * already saw so it cannot stick. */
@@ -1102,16 +775,10 @@ static void handle_key(const SDL_KeyboardEvent *key)
             return;
         case SDL_SCANCODE_F6: state_change_slot(-1); return;
         case SDL_SCANCODE_F7: state_change_slot(1); return;
-        case SDL_SCANCODE_G: if (!vk_cheat_blocked("G god")) pc98_toggle_godmode(); return;
-        case SDL_SCANCODE_CAPSLOCK:
-            if (vk_enabled) { pc98_host_key(0x71, 1); pc98_host_key(0x71, 0); rt_log("vkeyboard: CAPS guest key 71"); }
-            else pc98_toggle_godmode();
-            return;
-        case SDL_SCANCODE_F8: if (!vk_cheat_blocked("F8 MP")) pc98_mp_max(); return;
-        case SDL_SCANCODE_F12:
-            if (vk_enabled) { pc98_host_key(0x53, 1); pc98_host_key(0x53, 0); rt_log("vkeyboard: F12 guest vf.2 53, cheat disabled"); }
-            else pc98_stage_clear();
-            return;
+        case SDL_SCANCODE_G: pc98_toggle_godmode(); return;
+        case SDL_SCANCODE_CAPSLOCK: pc98_toggle_godmode(); return;
+        case SDL_SCANCODE_F8: pc98_mp_max(); return;
+        case SDL_SCANCODE_F12: pc98_stage_clear(); return;
         case SDL_SCANCODE_F2: pc98_speed_reset(); return; /* F2: game speed back to normal */
         case SDL_SCANCODE_F3: pc98_host_key(PC98_F10, 1); return; /* F3: game speed slower (PC-98 F10) */
         case SDL_SCANCODE_F11: {
@@ -1143,8 +810,7 @@ static void update_title(void)
         snprintf(filter_label, sizeof(filter_label), "CRT (curve %d%%)", crt_params()->curve);
     else
         snprintf(filter_label, sizeof(filter_label), "%s", filter_name(filter_mode));
-    snprintf(title, sizeof(title), "%s (recompiled)%s - %s%s%s%s", game_title(),
-             vk_enabled ? " - VKBD(cheats off)" : "", filter_label,
+    snprintf(title, sizeof(title), "%s (recompiled) - %s%s%s%s", game_title(), filter_label,
              pause_overlay ? " - PAUSE" : "", message[0] ? " - " : "", message);
     if (strcmp(title, shown) != 0) {
         snprintf(shown, sizeof(shown), "%s", title);
@@ -1184,7 +850,6 @@ void display_frame(void)
     }
     display_frames++;
     push_test_keys();
-    push_test_vk();
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         if (event.type == SDL_EVENT_QUIT) {
@@ -1197,11 +862,6 @@ void display_frame(void)
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         case SDL_EVENT_GAMEPAD_BUTTON_UP: handle_gamepad_button(&event.gbutton); break;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: handle_gamepad_axis(&event.gaxis); break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (event.button.button == SDL_BUTTON_LEFT)
-                vk_mouse_button(event.button.x, event.button.y, event.button.down);
-            break;
         case SDL_EVENT_GAMEPAD_ADDED:
         case SDL_EVENT_GAMEPAD_REMOVED: handle_gamepad_device(&event.gdevice); break;
         default: break;
@@ -1248,19 +908,14 @@ void display_frame(void)
     }
     uint64_t render_start = SDL_GetTicksNS();
     upload_frame(video_render());
-    SDL_SetRenderDrawColor(renderer, 26, 17, 11, 255); /* coffee side bars (RetroDOS 26,17,11); SDL letterbox bars take this clear colour, vk bezel draws over it */
+    SDL_SetRenderDrawColor(renderer, 26, 17, 11, 255); /* coffee side bars (RetroDOS 26,17,11); SDL letterbox bars take this clear colour */
     SDL_RenderClear(renderer);
     SDL_FRect dst = {0.0f, 0.0f, (float)SRC_W, (float)logical_height()};
     SDL_RenderTexture(renderer, filter_mode == FILTER_NONE ? texture_src : texture_filtered, 0, &dst);
     draw_messages();
     draw_pause();
-    vk_tick();
-    int vk_drawn = vk_draw();
     take_screenshots();
     SDL_RenderPresent(renderer);
-    if (vk_drawn)
-        SDL_SetRenderLogicalPresentation(renderer, SRC_W, logical_height(),
-                                         SDL_LOGICAL_PRESENTATION_LETTERBOX);
     double render_ms = (double)(SDL_GetTicksNS() - render_start) / 1e6;
     render_debt_ms += render_ms - FRAME_PERIOD_MS;
     if (render_debt_ms < 0) render_debt_ms = 0;

@@ -9,7 +9,6 @@
  * same way. The save also stores RUSTY_STAGE and the game's continue file (GAMEDATA.CFG) as they were at the
  * start; loading restores them. */
 #include "rt.h"
-#include "virtual_keyboard.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,21 +61,8 @@ static void record(long frame, uint8_t code, uint8_t down)
 #define EVENT_STAGECLEAR 0xF2
 #define EVENT_SPEEDRESET 0xF3
 
-static int vk_cheats_disabled(void)
-{
-    int v = vk_parse_bool(getenv("RETRO_VIRTUAL_KEYBOARD"));
-    if (v < 0) v = vk_parse_bool(getenv("RETROPC98_VIRTUAL_KEYBOARD"));
-    return v > 0;
-}
-
 static void apply(long frame, uint8_t code, uint8_t down)
 {
-    if (code >= EVENT_GODMODE && code <= EVENT_STAGECLEAR &&
-        vk_cheats_disabled()) {
-        rt_log("vkeyboard: cheat event %02X blocked (virtual keyboard on)", code);
-        if (code == EVENT_GODMODE) cheats_set_godmode(0);
-        return;
-    }
     record(frame, code, down);
     if (code == EVENT_GODMODE) {
         cheats_set_godmode(down);

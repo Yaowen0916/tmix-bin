@@ -13,7 +13,8 @@ One game, one program: double-click `tmix.exe` and it starts — no menu, no lau
 
 ## Thanks
 
-This project stands on the shoulders of **karmasugar's [rusty-bin](https://github.com/karmasugar/rusty-bin)**,
+This repository is a **fork of karmasugar's [rusty-bin](https://github.com/karmasugar/rusty-bin)**,
+and stands on its shoulders,
 the native recompilation of *Rusty* (C-Lab's earlier PC-98 action game). The x86-to-C translator, the
 PC-98 runtime, and the "bring your own game files" sharing model are all from rusty-bin; Totsugeki! Mix
 shares Rusty's engine lineage, so adapting it was mostly a matter of coverage work and fixes, not
@@ -33,11 +34,12 @@ C-Lab, and implies no endorsement or license. All rights to the game belong to t
 - `FONT.ROM` (288768 bytes): the PC-98 kanji font ROM. Without it, menu text is empty.
 - `ym2608_adpcm_rom.bin` (8192 bytes): the YM2608 rhythm ROM. Without it, the drums are silent.
 
-This repository and the releases contain no game data and no ROMs. You need your own copy of the game.
+This repository contains source code only — no game data, no ROMs, no binaries.
+You need your own copy of the game.
 
 ## Launch
 
-Download the package for your system from the releases and unpack it. Put the game image and the two
+Build it yourself (see Build below). Put the game image and the two
 ROMs in the same folder as the program (the ROMs can also go in a folder `roms` there).
 
 - Windows: double-click `tmix.exe`, or drag the disk image onto it.
