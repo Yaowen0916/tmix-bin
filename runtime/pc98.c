@@ -13,8 +13,18 @@
  *   26k and none only answer the detection. System port 31h and the BIOS bytes at FD80:0002.
  * - Keys (input.c): host keys, RUSTY_KEYS="frame:code[:frames],..." (PC-98 key code in hex, default 10 frames),
  *   RUSTY_ENTER_AT=<frame> (RETURN), and the replay of a recording (RUSTY_LOAD, F5 saves, F9 loads,
- *   RUSTY_SAVE_AT=<frame> saves without a window). RUSTY_MAX_FRAMES stops the program. RUSTY_TRACE_IRQ=1 logs the interrupt counts at exit. */
+ *   RUSTY_SAVE_AT=<frame> saves without a window). RUSTY_MAX_FRAMES stops the program. RUSTY_TRACE_IRQ=1 logs the interrupt counts at exit.
+ * - Host pause (P key / gamepad Back-Select, display.c): a press freezes the machine at the frame boundary
+ *   (pause_loop below; emulated time, sound and interrupts stop, PAUSE is shown) and the next press resumes
+ *   with the wall clock reference reset, so nothing fast-forwards to catch up. ESC is not intercepted: it
+ *   goes to the game as a synthetic tap (send_esc_tap), for TMix's own pause/save menu and Rusty's own
+ *   pause, without the host PAUSE overlay on top of the game's menu.
+ *   The pause is host-only and not recorded: the emulated timeline does not change. Game keys pressed while
+ *   paused are swallowed (releases pass, so nothing sticks). Test hooks: RUSTY_PAUSE_AT=<frame>[:<ms>]
+ *   pauses at a frame and resumes after the given wall time (default 1000 ms), RUSTY_ESC_AT=<frame>[,...]
+ *   sends the ESC tap at those frames. */
 #include "rt.h"
+#include "mpu_pc98.h"
 #include "sound.h"
 
 #include <stddef.h>
@@ -36,6 +46,7 @@ static enum SoundBoard board = BOARD_86;
 static uint8_t board86_mask;
 static uint8_t opn_address[2];
 static uint8_t dip_switch_31 = 0x80;
+static uint8_t joy_strobe;
 static uint8_t master_mask = 0xFF;
 static uint8_t slave_mask = 0xFF;
 static uint16_t irq_pending;
@@ -57,6 +68,19 @@ static int64_t wall_start_ns;
 static int live_window;
 static long save_at = -1;
 static long max_frames = -1;
+static int paused;
+static int esc_pending;
+static int64_t pause_deadline_wall_ns;
+static int esc_tap_active;
+static int esc_tap_seen_at_send;
+static long esc_tap_frame;
+static long pause_at_frame = -1;
+static long pause_at_ms = 1000;
+static int pause_at_done;
+static long esc_at_frames[8];
+static int esc_at_count;
+static int esc_at_next;
+#define ESC_TAP_TIMEOUT_FRAMES 30
 static long irq_counts[16];
 static int64_t pit_due_ns = -1;
 static long late_counts[6];
@@ -99,12 +123,91 @@ int pc98_key_pressed(uint8_t code)
 
 void pc98_host_key(uint8_t code, int down)
 {
+    /* Game keys pressed while paused are swallowed; releases pass so a key held before the pause
+     * does not stick. A key pressed during the pause and still held at the resume is not seen
+     * until it is pressed again. */
+    if (paused && down) return;
     input_host_key(current_frame(), code, down);
 }
 
 void pc98_toggle_godmode(void)
 {
     input_host_special(current_frame(), 0xF0);
+}
+
+void pc98_mp_max(void)
+{
+    input_host_special(current_frame(), 0xF1);
+}
+
+void pc98_stage_clear(void)
+{
+    input_host_special(current_frame(), 0xF2);
+}
+
+void pc98_speed_reset(void)
+{
+    input_host_special(current_frame(), 0xF3);
+}
+
+static void set_paused(int on)
+{
+    if (paused == on) return;
+    paused = on;
+    display_set_pause(on);
+    rt_log("pause %s at frame %ld", on ? "on" : "off", current_frame());
+    if (!on) {
+        pause_deadline_wall_ns = 0;
+        /* Resume from here: the wall clock reference moves, so the game does not fast-forward
+         * to catch up the paused time (keep_to_wall_clock would also recover, this is exact). */
+        wall_start_ns = wall_ns() - now_ns;
+    }
+}
+
+/* ESC for the game, sent as a tap however long the host key is held. It is released in rt_poll_events
+ * as soon as the game has read it (cheats_esc_seen), because TMix's pause/save menu exits while ESC is
+ * still held (holding ESC only flickers its black frame) and Rusty's handle_pause waits for the release. */
+static void send_esc_tap(Cpu *c)
+{
+    set_paused(0);
+    esc_tap_active = 1;
+    esc_tap_frame = current_frame();
+    esc_tap_seen_at_send = cheats_esc_seen(c);
+    input_host_key(current_frame(), 0x00, 1);
+    rt_log("pause: ESC sent to the game at frame %ld", current_frame());
+}
+
+/* The host pause key (P / gamepad Back-Select): each press toggles, the release does nothing. */
+void pc98_pause_key(int down)
+{
+    if (down) set_paused(!paused);
+}
+
+/* The ESC key: the game's own pause/save menu, as a synthetic tap (send_esc_tap, from rt_poll_events
+ * where the Cpu is at hand). While the host pause is on, ESC is swallowed like the other game keys;
+ * P resumes first. The release does nothing: the tap releases itself once the game has read it. */
+void pc98_esc_key(int down)
+{
+    if (down && !paused) esc_pending = 1;
+}
+
+/* While paused the machine is frozen inside rt_poll_events: no instructions run, so emulated time,
+ * the PIT, vsync and sound do not advance (the queued audio plays out, then silence). Only host
+ * events are polled: the resume press, quit, F8 and friends. */
+static void pause_loop(Cpu *c)
+{
+    (void)c;
+    while (paused) {
+        display_frame();
+        if (!paused) break;
+        int64_t now = wall_ns();
+        if (pause_deadline_wall_ns && now >= pause_deadline_wall_ns) {
+            rt_log("pause: RUSTY_PAUSE_AT time up, resume");
+            set_paused(0);
+            break;
+        }
+        usleep(5000);
+    }
 }
 
 /* Time spent in emulated system code (DOS calls) that the real machine would run as instructions. */
@@ -125,7 +228,13 @@ long long pc98_clock_seconds(void)
 
 static int opna_enabled(void)
 {
-    return board == BOARD_OPNA || (board == BOARD_86 && (board86_mask & 1));
+    /* The YM2608 registers are always accessible once an 86/OPNA board is installed.
+     * The A460h mask bits do not gate register access on real hardware: PMDB2 4.7a
+     * writes 0x40 to A460h during board detection, which used to clear this flag and
+     * made the status read return 0x00 and the extended registers 0xFF, so PMDB2
+     * concluded "no board" (INT 60h AH=09h returned AL=0xFF) and the game never
+     * played music. Rusty's older drivers write 0x41, which is why Rusty worked. */
+    return board == BOARD_OPNA || board == BOARD_86;
 }
 
 static int chip_emulated(void)
@@ -160,7 +269,20 @@ void pc98_init(Cpu *c)
     frame_ns = (int64_t)(1e9 / FRAME_RATE);
     ns_per_instruction = 1000000.0 / (double)cycles;
     if (getenv("RUSTY_MAX_FRAMES")) max_frames = atol(getenv("RUSTY_MAX_FRAMES"));
+    const char *pause_at = getenv("RUSTY_PAUSE_AT");
+    if (pause_at) {
+        pause_at_frame = atol(pause_at);
+        const char *colon = strchr(pause_at, ':');
+        if (colon) pause_at_ms = atol(colon + 1);
+    }
+    const char *esc_at = getenv("RUSTY_ESC_AT");
+    while (esc_at && *esc_at && esc_at_count < 8) {
+        char *end;
+        esc_at_frames[esc_at_count++] = strtol(esc_at, &end, 10);
+        esc_at = *end == ',' ? end + 1 : 0;
+    }
     input_init();
+    mpu_pc98_init();
     if (getenv("RUSTY_SAVE_AT")) save_at = atol(getenv("RUSTY_SAVE_AT"));
     live_window = !fast_mode;
     if (input_replaying(0)) fast_mode = 1;
@@ -169,7 +291,7 @@ void pc98_init(Cpu *c)
     if (getenv("RUSTY_TRACE_IRQ")) atexit(report_interrupts);
     video_init(c->mem);
     if (chip_emulated()) sound_init();
-    if (!fast_mode || getenv("RUSTY_GPU_CHECK")) display_init();
+    if (!fast_mode || getenv("RUSTY_GPU_CHECK") || getenv("RUSTY_SCREENSHOT")) display_init();
     const char *egc = getenv("RUSTY_EGC");
     int egc_present = !egc || atoi(egc) != 0;
     video_set_egc_available(egc_present);
@@ -343,8 +465,20 @@ void rt_poll_events(Cpu *c)
     rt_changes++;
     poll_count++;
     update_time(c);
+    if (esc_pending) {
+        esc_pending = 0;
+        send_esc_tap(c);
+    }
+    if (esc_tap_active &&
+        ((cheats_esc_seen(c) && (!esc_tap_seen_at_send || current_frame() > esc_tap_frame)) ||
+         current_frame() - esc_tap_frame > ESC_TAP_TIMEOUT_FRAMES)) {
+        esc_tap_active = 0;
+        input_host_key(current_frame(), 0x00, 0);
+        rt_log("pause: ESC released at frame %ld", current_frame());
+    }
     keep_to_wall_clock();
     run_pit();
+
     if (chip_emulated()) {
         unsigned edges = sound_update(now_ns);
         if (edges != sound_edges) raise_irq(SOUND_IRQ);
@@ -363,6 +497,16 @@ void rt_poll_events(Cpu *c)
                    (unsigned long long)c->icount, (unsigned long long)state_fingerprint(c));
             exit(0);
         }
+        while (esc_at_next < esc_at_count && frame >= esc_at_frames[esc_at_next]) {
+            esc_at_next++;
+            send_esc_tap(c);
+        }
+        if (!pause_at_done && pause_at_frame >= 0 && frame >= pause_at_frame) {
+            pause_at_done = 1;
+            pause_deadline_wall_ns = wall_ns() + (int64_t)pause_at_ms * 1000000LL;
+            set_paused(1);
+        }
+        if (paused) pause_loop(c);
         if (vsync_armed) raise_irq(2);
         input_frame(previous, frame);
         cheats_frame(c);
@@ -371,6 +515,7 @@ void rt_poll_events(Cpu *c)
         if (fast_mode && live_window && !input_replaying(frame)) go_live();
         if (fast_mode && live_window && frame % 2000 == 0) rt_log("replay: frame %ld", frame);
     }
+    if (mpu_pc98_poll()) raise_irq(6); /* MPU-PC98 RX pending (UART mode); poll-only guests unaffected */
     if (irq_pending) deliver_interrupts(c);
     plan_next_check(c);
     update_interrupt_waiting();
@@ -497,6 +642,7 @@ static uint8_t pit_read(void)
 
 static uint8_t port_read8(Cpu *c, uint16_t port)
 {
+    if (mpu_pc98_is_port(port)) return mpu_pc98_read(port);
     uint8_t video_value;
     if (video_in8(port, &video_value)) return video_value;
     switch (port) {
@@ -508,6 +654,48 @@ static uint8_t port_read8(Cpu *c, uint16_t port)
         return (uint8_t)(irq_in_service >> 8);
     case 0x0A:
         return slave_mask;
+    case 0x30: {
+        /* PC-98 keyboard data (8255 PPI port A): the next queued key code. TMix reads the
+         * keyboard here (tm_305d), not through INT 18h, so without this the game never sees a key. */
+        uint8_t code = 0xFF;
+        display_key_queued(&code, 1);
+        return code;
+    }
+    case 0x32: {
+        /* PC-98 keyboard status (8255 PPI port C): bit 1 (02h) = a key code is available in
+         * port 0x30, bits 3-5 clear. tm_305d only reads port 0x30 when this bit is set. */
+        uint8_t code;
+        return display_key_queued(&code, 0) ? 0x02 : 0x00;
+    }
+    case 0x7FD9: {
+        /* PC-98 joystick port, selected by the last strobe written to 0x7FDD. TMix reads its
+         * buttons and directions here (tm_2e5b): the keyboard path (tm_2de1) is not taken
+         * because CS:[0x2cba] != 0xff, so without this the title menu never sees a key.
+         * Active-low: a clear bit means pressed. Scripted/host keys drive the virtual stick:
+         * Z/Space/Enter = button 1, X = button 2, arrows = stick. Direction bytes are signed
+         * (Right/Down = +1, Left/Up = -1); the low/high nibbles are read with strobes
+         * 0x80/0xA0 (X) and 0xC0/0xF0 (Y), buttons with strobe 0x00 (bit 7 = button 1,
+         * bit 5 = button 2). */
+        /* Direction signs per tm_2cdd (verified by disassembly): CX>=0x8000 (negative)
+         * -> 0x04 Left, CX positive nonzero -> 0x08 Right; DX>=0x8000 -> 0x01 Up,
+         * DX positive nonzero -> 0x02 Down. The joystick byte is sign-extended by cbw,
+         * so Right/Down are +1 and Left/Up are -1 (0xFF) here. */
+        uint8_t x = display_key_down(0x48) ? 0x01 : display_key_down(0x46) ? 0xFF : 0x00;
+        uint8_t y = display_key_down(0x4B) ? 0x01 : display_key_down(0x43) ? 0xFF : 0x00;
+        switch (joy_strobe) {
+        case 0x00: {
+            uint8_t b = 0xFF;
+            if (display_key_down(0x29) || display_key_down(0x34) || display_key_down(0x1C)) b &= ~0x80;
+            if (display_key_down(0x2A)) b &= ~0x20;
+            return b;
+        }
+        case 0x80: return x & 0x0F;
+        case 0xA0: return (uint8_t)(x >> 4);
+        case 0xC0: return y & 0x0F;
+        case 0xF0: return (uint8_t)(y >> 4);
+        default: return 0xFF;
+        }
+    }
     case 0x31:
         return dip_switch_31;
     case 0x42:
@@ -536,6 +724,10 @@ static uint8_t port_read8(Cpu *c, uint16_t port)
 
 static void port_write8(Cpu *c, uint16_t port, uint8_t value)
 {
+    if (mpu_pc98_is_port(port)) {
+        mpu_pc98_write(port, value);
+        return;
+    }
     if (video_out8(port, value)) return;
     switch (port) {
     case 0x00:
@@ -555,6 +747,14 @@ static void port_write8(Cpu *c, uint16_t port, uint8_t value)
         update_interrupt_waiting();
         return;
     case 0x5F:
+        return;
+    case 0x32:
+        /* PC-98 keyboard control (8255 PPI port C): TMix writes 0x37 here to reset the
+         * keyboard state machine (tm_305d no-key path). Accept silently. */
+        return;
+    case 0x7FDD:
+        /* PC-98 joystick strobe: selects which nibble/button group port 0x7FD9 returns. */
+        joy_strobe = value;
         return;
     case 0x64:
         vsync_armed = 1;

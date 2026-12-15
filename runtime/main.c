@@ -2,7 +2,7 @@
  * (RUSTY_DRIVERS="FILE.COM options;..." replaces the list, RUSTY_DRIVERS=none runs none), then the program named on
  * the command line. The first free segment is 0863, as in DOSBox-X. The exit code of the program is returned.
  * The command line names the game: a disk image (.hdi, .d88, .hdm), a folder with the game files or with disk images
- * (BOOT.COM starts), or a program file (with an optional command tail; the game folder is then RUSTY_GAME_DIR, else
+ * (the start program, RETRO_START_PROGRAM, runs), or a program file (with an optional command tail; the game folder is then RUSTY_GAME_DIR, else
  * the folder of the program). Without a game argument, the game in the folder of the program starts.
  * The code files of the game select the modules.
  * After the program ends, the resident drivers play for RUSTY_TAIL_SECONDS more (default 3, 0 = none). */
@@ -57,8 +57,9 @@ static void play_tail(Cpu *c)
 
 int main(int argc, char **argv)
 {
+    platform_map_env_aliases();
     platform_setup_log();
-    rt_log("rusty %s", RUSTY_VERSION);
+    rt_log("%s %s", RETRO_PROGRAM_NAME, RUSTY_VERSION);
     char found[1024];
     const char *game = argc > 1 ? argv[1] : 0;
     if (!game) {
@@ -98,7 +99,17 @@ int main(int argc, char **argv)
     dos_init(c, FIRST_FREE_SEGMENT);
     run_drivers(c);
     bios_init(c);
-    int code = whole_game ? dos_run(c, "BOOT.COM", "")
+    if (!getenv("RUSTY_NO_STARTUP")) {
+        for (const char *const *item = rt_startup; *item; item++) {
+            /* The launcher cleared the text screen before the logo; the driver
+             * banners would otherwise show through the graphics. */
+            memset(c->mem + 0xA0000, 0, 0x4000);
+            rt_log("startup: %s", *item);
+            int scode = dos_run(c, *item, "");
+            if (scode < 0) rt_log("startup %s failed (%d), continuing", *item, scode);
+        }
+    }
+    int code = whole_game ? dos_run(c, RETRO_START_PROGRAM, "")
                           : dos_run_file(c, fopen(game, "rb"), name, argc > 2 ? argv[2] : "");
     if (code == -1) rt_fatal("cannot open %s", game);
     if (code == -2) rt_fatal("%s: no recompiled module matches this file", game);

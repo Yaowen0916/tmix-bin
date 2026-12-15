@@ -548,7 +548,11 @@ void rt_select_modules(void)
 
 #define HASH_CACHE_SIZE 8
 
-const RtModule *rt_find_module(Cpu *c, uint16_t load_seg)
+/* Identify the recompiled module for the image at load_seg. Modules that share code (e.g. TMix ENEMY1/4/6,
+ * whose signature hashes are identical) cannot be told apart by signature alone, so when the file name is
+ * known prefer a module that matches both the name and the signature; otherwise fall back to the first
+ * signature match, as before. */
+const RtModule *rt_find_module(Cpu *c, uint16_t load_seg, const char *name)
 {
     struct {
         uint16_t base;
@@ -556,22 +560,26 @@ const RtModule *rt_find_module(Cpu *c, uint16_t load_seg)
         uint64_t hash;
     } cache[HASH_CACHE_SIZE];
     int cached = 0;
-    for (const RtModule *const *module = module_list(); *module; module++) {
-        uint64_t hash = 0;
-        int found = 0;
-        for (int i = 0; i < cached && !found; i++) {
-            found = cache[i].base == (*module)->base && cache[i].mask == (*module)->mask;
-            hash = cache[i].hash;
-        }
-        if (!found) {
-            hash = signature_hash(c, rt_linear(load_seg, (*module)->base), (*module)->mask);
-            if (cached < HASH_CACHE_SIZE) {
-                cache[cached].base = (*module)->base;
-                cache[cached].mask = (*module)->mask;
-                cache[cached++].hash = hash;
+    for (int pass = 0; pass < 2; pass++) {
+        for (const RtModule *const *module = module_list(); *module; module++) {
+            if (pass == 0 && (!name || strcasecmp((*module)->name, name) != 0)) continue;
+            uint64_t hash = 0;
+            int found = 0;
+            for (int i = 0; i < cached && !found; i++) {
+                found = cache[i].base == (*module)->base && cache[i].mask == (*module)->mask;
+                hash = cache[i].hash;
             }
+            if (!found) {
+                hash = signature_hash(c, rt_linear(load_seg, (*module)->base), (*module)->mask);
+                if (cached < HASH_CACHE_SIZE) {
+                    cache[cached].base = (*module)->base;
+                    cache[cached].mask = (*module)->mask;
+                    cache[cached++].hash = hash;
+                }
+            }
+            if (hash == (*module)->signature_hash) return *module;
         }
-        if (hash == (*module)->signature_hash) return *module;
+        if (!name) break;
     }
     return 0;
 }
@@ -625,7 +633,7 @@ static const RtModule *module_at(Cpu *c, uint16_t segment, uint16_t *load_seg)
             return instances[i].module;
         }
     }
-    const RtModule *module = rt_find_module(c, segment);
+    const RtModule *module = rt_find_module(c, segment, 0);
     if (module) *load_seg = segment;
     return module;
 }
@@ -774,6 +782,22 @@ static RtFunc resolve_far(Cpu *c, uint16_t segment, uint16_t offset, const RtMod
 
 void rt_call_far(Cpu *c, uint16_t segment, uint16_t offset)
 {
+    if (segment == 0 && offset == 0) {
+        /* Far call through a cleared pointer/vector (TMix exit tail-play:
+         * the stopped sound driver's IRQ handler calls its old callback,
+         * now 0000:0000). The default BIOS handler there just returns;
+         * simulate that far return instead of interpreting the vector
+         * table as code. */
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            rt_log("far call to 0000:0000 from %s %04x: simulating default-handler return",
+                   c->module ? c->module->name : "unknown code", c->cs);
+        }
+        c->ret_ip = pop16(c);
+        c->ret_cs = pop16(c);
+        return;
+    }
     const RtModule *module;
     uint16_t load_seg;
     RtFunc func = resolve_far(c, segment, offset, &module, &load_seg);
@@ -793,6 +817,24 @@ void rt_call_far(Cpu *c, uint16_t segment, uint16_t offset)
 
 void rt_jump_far(Cpu *c, uint16_t segment, uint16_t offset)
 {
+    if (segment == 0 && offset == 0) {
+        /* Interrupt-handler chain to a cleared old vector (TMix exit: the
+         * sound driver was stopped/restored, then tail-play still raises
+         * its IRQ and the handler chains to 0000:0000). On the real machine
+         * that old vector is the default BIOS handler: EOI + IRET. Simulate
+         * the IRET instead of interpreting the vector table as code. */
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            rt_log("far jump to 0000:0000 from %s %04x: simulating default-handler IRET",
+                   c->module ? c->module->name : "unknown code", c->cs);
+        }
+        pc98_end_of_interrupt(1);
+        c->ret_ip = pop16(c);
+        c->ret_cs = pop16(c);
+        c->flags = pop16(c);
+        return;
+    }
     rt_call_far(c, segment, offset);
 }
 
@@ -822,12 +864,31 @@ void rt_call_interrupt(Cpu *c, uint8_t number)
 {
     uint16_t offset = rd16(c, 0, (uint16_t)(number * 4));
     uint16_t segment = rd16(c, 0, (uint16_t)(number * 4 + 2));
+    if (segment == 0) {
+        /* No handler installed (e.g. a driver restored/cleared its vector on
+         * the way out, then the tail-play idle still raises the IRQ): on the
+         * real machine the default BIOS handler just EOIs and returns.
+         * Calling 0000:0000 would interpret the vector table as code. */
+        static int logged[256];
+        if (!logged[number]) {
+            logged[number] = 1;
+            rt_log("INT %02xh vector is 0000:%04x: default EOI/IRET", number, offset);
+        }
+        if (number >= 0x08 && number < 0x10) pc98_end_of_interrupt(0);
+        if (number >= 0x10 && number < 0x18) pc98_end_of_interrupt(1);
+        return;
+    }
     uint16_t caller_cs = c->cs;
     push16(c, c->flags);
     push16(c, c->cs);
     push16(c, FAKE_RETURN_IP);
     c->flags &= ~(F_IF | F_TF);
     rt_call_far(c, segment, offset);
+    if (c->ret_ip == FAKE_RETURN_IP && c->ret_cs == 0) {
+        /* Handler chained/returned through a cleared vector to the default
+         * handler (see rt_interpret): that is a normal return here. */
+        c->ret_cs = caller_cs;
+    }
     if (c->ret_ip != FAKE_RETURN_IP || c->ret_cs != caller_cs) {
         rt_fatal("INT %02xh handler returned to %04x:%04x, expected %04x:%04x", number, c->ret_cs, c->ret_ip,
                  caller_cs, FAKE_RETURN_IP);

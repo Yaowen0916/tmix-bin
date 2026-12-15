@@ -26,7 +26,7 @@
 #define ATTR_LONG_NAME 0x0F
 #define ATTR_VOLUME 0x08
 #define ATTR_DIRECTORY 0x10
-#define START_PROGRAM "BOOT.COM"
+#define START_PROGRAM RETRO_START_PROGRAM /* BOOT.COM upstream; TM.EXE for TMix (CMake) */
 
 typedef struct {
     char name[13];

@@ -4,10 +4,12 @@
  * the same key changes from the start reaches the same state. RUSTY_SAVE_AT=<frame> writes the recording up to that
  * frame to RUSTY_SAVE (default save.rec in the user folder, build/recomp in dev builds); RUSTY_LOAD=<file> replays it
  * at full speed without a window and continues live from the saved frame. The recording keeps working
- * after a rebuild as long as the translated code behaves the same. Runtime events (god mode, G) are recorded the
+ * after a rebuild as long as the translated code behaves the same. Runtime events (god mode G/Caps Lock, MP max F8)
+ * are recorded the
  * same way. The save also stores RUSTY_STAGE and the game's continue file (GAMEDATA.CFG) as they were at the
  * start; loading restores them. */
 #include "rt.h"
+#include "virtual_keyboard.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,14 +53,45 @@ static void record(long frame, uint8_t code, uint8_t down)
     changes[change_count++] = (KeyChange){frame, code, down};
 }
 
-/* Codes from F0h are runtime events, not PC-98 keys: F0h = god mode (down = on/off). */
+/* Codes from F0h are runtime events, not PC-98 keys: F0h = god mode (down = on/off), F1h = MP max,
+ * F2h = stage clear, F3h = game speed reset (all momentary; the release half of a scripted event does nothing). In RUSTY_KEYS
+ * these are written as hex codes, e.g. "24000:F1" presses F8's MP max at frame 24000 (not the PC-98
+ * F1 key, 62h). */
 #define EVENT_GODMODE 0xF0
+#define EVENT_MPMAX 0xF1
+#define EVENT_STAGECLEAR 0xF2
+#define EVENT_SPEEDRESET 0xF3
+
+static int vk_cheats_disabled(void)
+{
+    int v = vk_parse_bool(getenv("RETRO_VIRTUAL_KEYBOARD"));
+    if (v < 0) v = vk_parse_bool(getenv("RETROPC98_VIRTUAL_KEYBOARD"));
+    return v > 0;
+}
 
 static void apply(long frame, uint8_t code, uint8_t down)
 {
+    if (code >= EVENT_GODMODE && code <= EVENT_STAGECLEAR &&
+        vk_cheats_disabled()) {
+        rt_log("vkeyboard: cheat event %02X blocked (virtual keyboard on)", code);
+        if (code == EVENT_GODMODE) cheats_set_godmode(0);
+        return;
+    }
     record(frame, code, down);
     if (code == EVENT_GODMODE) {
         cheats_set_godmode(down);
+        return;
+    }
+    if (code == EVENT_MPMAX) {
+        if (down) cheats_request_mp_max();
+        return;
+    }
+    if (code == EVENT_STAGECLEAR) {
+        if (down) cheats_request_stage_clear();
+        return;
+    }
+    if (code == EVENT_SPEEDRESET) {
+        if (down) cheats_request_speed_reset();
         return;
     }
     display_key_set(code, down);
@@ -69,7 +102,12 @@ static int snapshot_loaded;
 
 void input_host_special(long frame, uint8_t code)
 {
-    if (input_replaying(frame) || code != EVENT_GODMODE) return;
+    if (input_replaying(frame)) return;
+    if (code == EVENT_MPMAX || code == EVENT_STAGECLEAR || code == EVENT_SPEEDRESET) {
+        apply(frame, code, 1);
+        return;
+    }
+    if (code != EVENT_GODMODE) return;
     godmode_on = !godmode_on;
     apply(frame, EVENT_GODMODE, (uint8_t)godmode_on);
 }

@@ -3,6 +3,16 @@
 #define RUSTY_RT_H
 
 #include <stddef.h>
+
+/* Player-facing identity of this build. The shared runtime defaults to the upstream rusty-bin spelling;
+ * a derived game (TMix) overrides these in CMake so its program name, log and start program are its own,
+ * never another game's. Internal RUSTY_* names stay for compatibility. */
+#ifndef RETRO_PROGRAM_NAME
+#define RETRO_PROGRAM_NAME "rusty"
+#endif
+#ifndef RETRO_START_PROGRAM
+#define RETRO_START_PROGRAM "BOOT.COM"
+#endif
 #include <stdio.h>
 #include <stdint.h>
 
@@ -59,6 +69,7 @@ typedef struct RtModule {
 extern const RtModule *const rt_modules[];
 extern const RtModule *const rt_main_module;
 extern const char *const rt_drivers[];
+extern const char *const rt_startup[];
 
 /* The original file of a module and the FNV-1a 64 hash of its bytes: at start the runtime hashes the game files and
  * uses only the modules whose file matches (the Japanese and English code files share their first bytes). */
@@ -351,6 +362,8 @@ void video_state(VideoState *state);
 void video_frame(long frame);
 int display_init(void);
 void display_message(const char *text, int seconds);
+void display_set_pause(int on);
+int display_pause_shown(void);
 void display_fatal(const char *text);
 void display_frame(void);
 int display_key_down(uint8_t code);
@@ -390,7 +403,16 @@ void input_save(long frame);
 const char *input_save_path(void);
 void pc98_host_key(uint8_t code, int down);
 void pc98_toggle_godmode(void);
+void pc98_mp_max(void);
+void pc98_stage_clear(void);
+void pc98_speed_reset(void);
+void pc98_pause_key(int down);
+void pc98_esc_key(int down);
 void cheats_set_godmode(int on);
+void cheats_request_mp_max(void);
+void cheats_request_stage_clear(void);
+void cheats_request_speed_reset(void);
+int cheats_esc_seen(Cpu *c);
 void cheats_frame(Cpu *c);
 long long pc98_clock_seconds(void);
 double pc98_time_ms(void);
@@ -457,7 +479,8 @@ int platform_writable(const char *path);
 int platform_replace_file(const char *from, const char *to);
 void platform_user_data_folder(char *out, size_t size);
 void platform_setup_log(void);
-const RtModule *rt_find_module(Cpu *c, uint16_t load_seg);
+void platform_map_env_aliases(void); /* TMIX_* settings -> the internal RUSTY_* names (platform.c) */
+const RtModule *rt_find_module(Cpu *c, uint16_t load_seg, const char *name);
 int rt_instance_segment(const char *name, uint16_t *load_seg);
 int rt_vector_is_recompiled(Cpu *c, uint8_t number);
 void rt_call_interrupt(Cpu *c, uint8_t number);

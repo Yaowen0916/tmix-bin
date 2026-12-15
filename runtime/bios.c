@@ -118,6 +118,15 @@ static void pps_int64(Cpu *c)
 int rt_bios_int(Cpu *c, uint8_t number)
 {
     switch (number) {
+    case 0x06:
+        /* TMix title-menu exit path (TM.EXE 1b08) executes INT 6 after its
+         * cleanup/printing and immediately before DOS AH=4Ch. No recompiled
+         * driver installs a vector-6 handler (rt_int checks that first), so
+         * on the real machine this reaches the default BIOS/DOS handler,
+         * which simply returns. Treat it as that no-op instead of fataling
+         * with "unsupported INT 06h" on the third title option. */
+        rt_log("INT 06h (default handler, no-op)");
+        return 1;
     case 0x18:
         bios_int18(c);
         return 1;
@@ -133,6 +142,16 @@ int rt_bios_int(Cpu *c, uint8_t number)
         return 1;
     case 0x64:
         pps_int64(c);
+        return 1;
+    case 0x33:
+        /* Mouse driver (INT 33h). TMix calls AX=0000 at startup to reset/init the mouse.
+         * The headless build has no mouse: report "no mouse driver" (AX=0) so the game
+         * uses the keyboard. Other mouse functions return zeros (position 0,0, no buttons). */
+        log_once(0x33, c->ax.b.h);
+        c->ax.x = 0;
+        c->bx.x = 0;
+        c->cx.x = 0;
+        c->dx.x = 0;
         return 1;
     default:
         return 0;

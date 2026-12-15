@@ -1,0 +1,6 @@
+# Names for TMix STORYED.COM. Entry points from the first four words of the overlay.
+# address	kind	name	comment
+0000:07d3	func	story_entry_0	Overlay entry 0.
+0000:088e	func	story_entry_1	Overlay entry 1.
+0000:0603	func	story_entry_2	Overlay entry 2.
+0000:08fd	func	story_entry_3	Overlay entry 3.

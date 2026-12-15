@@ -104,8 +104,31 @@ void platform_user_data_folder(char *out, size_t size)
 }
 
 /* Windows GUI program started without a console or pipe: the log goes to the console it was started from, else to
- * rusty.log next to the program (or in %APPDATA%\rusty when the program folder cannot be written). A valid stderr
+ * <program>.log next to the program (or in %APPDATA%\<program> when the folder cannot be written). A valid stderr
  * (console, pipe, file) and other systems stay as they are. */
+/* Player-facing settings may use this game's own prefix (TMIX_ROM_DIR, TMIX_SCALE, ...); map them onto the
+ * internal RUSTY_* names the runtime reads, so the documentation never has to teach another game's name.
+ * An explicitly set RUSTY_* value wins. No-op in the upstream build (no alias prefix defined). */
+void platform_map_env_aliases(void)
+{
+#ifdef RETRO_ENV_ALIAS_PREFIX
+    static const char *const suffixes[] = {"ROM_DIR", "FONT_ROM", "RHYTHM_ROM", "SCALE", "MUTE", "FILTER",
+                                           "SAVE_DIR", "GAME_DIR", "GODMODE", "FAST", "MAX_FRAMES", "KEYS"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char alias[64], internal[64];
+        snprintf(alias, sizeof(alias), "%s_%s", RETRO_ENV_ALIAS_PREFIX, suffixes[i]);
+        snprintf(internal, sizeof(internal), "RUSTY_%s", suffixes[i]);
+        const char *value = getenv(alias);
+        if (!value || getenv(internal)) continue;
+#ifdef _WIN32
+        _putenv_s(internal, value);
+#else
+        setenv(internal, value, 0);
+#endif
+    }
+#endif
+}
+
 void platform_setup_log(void)
 {
 #ifdef _WIN32
@@ -121,10 +144,10 @@ void platform_setup_log(void)
     if (!folder[0] || !platform_writable(folder)) {
         char base[400];
         platform_user_data_folder(base, sizeof(base));
-        snprintf(folder, sizeof(folder), "%s/rusty", base);
+        snprintf(folder, sizeof(folder), "%s/" RETRO_PROGRAM_NAME, base);
         platform_make_folder(folder);
     }
-    snprintf(path, sizeof(path), "%s/rusty.log", folder);
+    snprintf(path, sizeof(path), "%s/" RETRO_PROGRAM_NAME ".log", folder);
     if (freopen(path, "w", stderr)) setvbuf(stderr, 0, _IONBF, 0);
 #endif
 }

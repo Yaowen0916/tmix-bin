@@ -1,0 +1,4 @@
+# Names for TMix ENEMYOP.COM. Entry points are words 2 and 3 of the overlay.
+# address	kind	name	comment
+0000:00ad	func	enemy_entry_init	Overlay entry: init.
+0000:0e1f	func	enemy_entry_frame	Overlay entry: per-frame update.

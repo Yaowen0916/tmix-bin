@@ -1,26 +1,31 @@
 cmake_minimum_required(VERSION 3.25)
-project(rusty VERSION 0.1.0 LANGUAGES C CXX)
+project(tmix VERSION 0.1.0 LANGUAGES C CXX)
+add_compile_definitions(RETRO_GAME_NAME="TMix" RETRO_PROGRAM_NAME="tmix"
+                        RETRO_START_PROGRAM="TM.EXE" RETRO_ENV_ALIAS_PREFIX="TMIX")
 if(WIN32)
     enable_language(RC)
 endif()
 
-# Rusty (PC-98) recompiled to C. The Python tools in tools/recomp generate one C file per game module from the
-# unpacked game files; the runtime (runtime/) emulates the PC-98 around them.
+# Totsugeki! Mix (TMix, PC-98) recompiled to C. Derived from karmasugar's rusty-bin (the Rusty recompilation);
+# thanks to karmasugar. The Python tools in tools/recomp generate one C file per game module from the unpacked
+# game files; the runtime (runtime/) emulates the PC-98 around them. Internal names (RUSTY_* options and
+# environment variables, rusty_module/rusty_runtime) keep the upstream spelling for compatibility; everything
+# player-facing (program name, window title, log, packaging) says TMix.
 #   cmake --preset linux-dev && cmake --build --preset linux-dev
-#       -> build/linux-dev/rusty (window) and build/linux-dev/rusty_headless
+#       -> build/linux-dev/tmix (window) and build/linux-dev/tmix_headless
 #   cmake --preset linux-release && cmake --build --preset linux-release && cpack --preset linux-release
-#       -> build/packages/rusty-<version>-linux-x64.tar.gz
+#       -> build/packages/tmix-<version>-linux-x64.tar.gz
 #   cmake --preset win-release && cmake --build --preset win-release && cpack --preset win-release
-#       -> build/packages/rusty-<version>-win-x64.zip (cross build with MinGW-w64)
+#       -> build/packages/tmix-<version>-win-x64.zip (cross build with MinGW-w64)
 # Generation needs the unpacked game files (tools/extract.py, build/unpacked) and the project venv (uv sync).
 
 option(RUSTY_RELEASE "Release build: user data folder or portable mode, no missing log, no dev ROM folder" OFF)
-option(RUSTY_ENGLISH "Also build the modules of the English translation (46 OkuMen v1.0.3)" ON)
+option(RUSTY_ENGLISH "Also build the modules of the English translation (46 OkuMen v1.0.3)" OFF)
 
 set(RUSTY_PYTHON "${CMAKE_SOURCE_DIR}/.venv/bin/python" CACHE FILEPATH "Python of the project venv (uv sync)")
 set(RUSTY_UNPACKED_JA "${CMAKE_SOURCE_DIR}/build/unpacked/ja" CACHE PATH "Unpacked Japanese game files")
 set(RUSTY_UNPACKED_EN "${CMAKE_SOURCE_DIR}/build/unpacked/base" CACHE PATH "Unpacked English game files")
-set(RUSTY_GAME_JA "${CMAKE_SOURCE_DIR}/build/files/ja/RUSTY" CACHE PATH "Original Japanese game files (file hashes)")
+set(RUSTY_GAME_JA "${CMAKE_SOURCE_DIR}/build/files/ja/TMIX" CACHE PATH "Original Japanese game files (file hashes)")
 set(RUSTY_GAME_EN "${CMAKE_SOURCE_DIR}/build/files/base" CACHE PATH "Original English game files (file hashes)")
 set(RUSTY_COVERAGE "${CMAKE_SOURCE_DIR}/tools/recomp/coverage" CACHE PATH "Code offsets the original game executed")
 
@@ -37,12 +42,15 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set(RUSTY_MODULES "")
 set(RUSTY_SOURCES "")
 
-# rusty_module(<prefix> <ja|en> <file> [NAMES] [COVERAGE] [COVERAGE_TABLES] [ENTRIES] [HANDLERS] [ARGS ...]):
+# rusty_module(<prefix> <ja|en> <file> [NAMES] [COVERAGE] [COVERAGE_TABLES] [ENTRIES] [HANDLERS]
+#              [POSTPROCESS <script>] [ARGS ...]):
 # generate gen/<prefix>_gen.c with recomp.py. NAMES/ENTRIES add the files of tools/recomp/names and
 # tools/recomp/entries that exist (for en: the Japanese one, then the English one), COVERAGE the coverage file,
 # COVERAGE_TABLES the coverage file with --data-tables, HANDLERS the ENEMYn AI handler table (enemy_handlers.py).
+# POSTPROCESS runs a Python script on the generated C file right after recomp.py (TMix menu fixes, patch_tm.py);
+# if the script fails, the build fails.
 function(rusty_module prefix version file)
-    cmake_parse_arguments(PARSE_ARGV 3 M "NAMES;COVERAGE;COVERAGE_TABLES;ENTRIES;HANDLERS" "" "ARGS")
+    cmake_parse_arguments(PARSE_ARGV 3 M "NAMES;COVERAGE;COVERAGE_TABLES;ENTRIES;HANDLERS" "POSTPROCESS" "ARGS")
     if(version STREQUAL "en")
         set(input "${RUSTY_UNPACKED_EN}/${file}")
         set(module "en_${prefix}")
@@ -89,10 +97,16 @@ function(rusty_module prefix version file)
         set(commands COMMAND "${RUSTY_PYTHON}" "${RECOMP}/enemy_handlers.py" "${input}" --out "${handlers}")
         list(APPEND options --entries-file "${handlers}")
     endif()
+    set(postprocess "")
+    if(M_POSTPROCESS)
+        set(postprocess COMMAND "${RUSTY_PYTHON}" "${M_POSTPROCESS}" "${output}")
+        list(APPEND depends "${M_POSTPROCESS}")
+    endif()
     add_custom_command(
         OUTPUT "${output}"
         ${commands}
         COMMAND "${RUSTY_PYTHON}" "${RECOMP}/recomp.py" "${input}" ${options} ${identity} --out "${output}"
+        ${postprocess}
         DEPENDS ${depends}
         COMMENT "Recompiling ${version}/${file}"
         VERBATIM)
@@ -105,30 +119,34 @@ if(NOT EXISTS "${RUSTY_PYTHON}")
 endif()
 
 # The module table. The order is the search order of the runtime (rt_modules).
-rusty_module(boot ja BOOT.COM NAMES ARGS --entry 100 --entry 316 --entry 278)
-rusty_module(ongchk ja ONGCHK.COM NAMES ARGS --entry 100)
-rusty_module(clablogo ja CLABLOGO.EXE NAMES COVERAGE ARGS --exe)
-rusty_module(op ja OP.COM NAMES ARGS --entry 100)
-rusty_module(mgxload ja MGXLOAD.BIN NAMES ARGS --base 0 --entry 0)
+# TMix: the first module is the program to start. TMIX.COM itself is NOT recompiled
+# (recomp cannot lift its DAA instruction), so TM.EXE is started directly; the sound
+# drivers are loaded as modules and TM.EXE talks to them via INT 60h/63h/64h.
+# CLABLOGO.EXE runs as a startup program after the drivers, as TMIX.COM did.
+# TM.EXE gets the three menu fixes (main-menu edge detection, difficulty-screen edge
+# detection, keyboard debounce CH>=7) applied to its generated code at build time.
+rusty_module(tm ja TM.EXE NAMES ENTRIES POSTPROCESS "${RECOMP}/patch_tm.py" ARGS --exe --safe-point 0566)
+rusty_module(ongchk ja ONGCHK.COM ARGS --entry 100)
+rusty_module(clablogo ja CLABLOGO.EXE ARGS --exe)
 foreach(driver IN ITEMS pdr ppsdrv pmdb2)
     string(TOUPPER "${driver}.COM" file)
-    rusty_module(${driver} ja ${file} NAMES COVERAGE_TABLES ENTRIES ARGS --entry 100)
+    rusty_module(${driver} ja ${file} ARGS --entry 100)
 endforeach()
+rusty_module(grpegc ja GRPEGC.COM NAMES ENTRIES ARGS --base 0 --data-tables)
+rusty_module(grpgdc ja GRPGDC.COM NAMES ENTRIES ARGS --base 0 --data-tables)
 set(OVERLAY NAMES COVERAGE ENTRIES ARGS --base 0 --data-tables)
-rusty_module(enemy10 ja ENEMY10.COM HANDLERS ${OVERLAY})
-foreach(n RANGE 1 9)
-    rusty_module(enemy${n} ja ENEMY${n}.COM HANDLERS ${OVERLAY})
-endforeach()
-rusty_module(grpegc ja GRPEGC.COM ${OVERLAY})
-rusty_module(grpgdc ja GRPGDC.COM ${OVERLAY})
-# 00D4: the top of the main loop, the snapshot save point (runtime/state.c).
-rusty_module(jo ja JO.EXE NAMES COVERAGE ENTRIES ARGS --exe --safe-point 00d4)
 rusty_module(magload ja MAGLOAD.COM ${OVERLAY} --entry 0)
-rusty_module(story10 ja STORY10.COM ${OVERLAY})
-foreach(n RANGE 1 9)
-    rusty_module(story${n} ja STORY${n}.COM ${OVERLAY})
+set(TM_OVERLAY NAMES ENTRIES ARGS --base 0 --data-tables)
+rusty_module(storyop ja STORYOP.COM ${TM_OVERLAY})
+rusty_module(storyed ja STORYED.COM ${TM_OVERLAY})
+rusty_module(enemyop ja ENEMYOP.COM ${TM_OVERLAY})
+rusty_module(enemyed ja ENEMYED.COM ${TM_OVERLAY})
+foreach(n RANGE 1 10)
+    rusty_module(story${n} ja STORY${n}.COM ${TM_OVERLAY})
 endforeach()
-rusty_module(visual ja VISUAL.COM ${OVERLAY})
+foreach(n RANGE 1 10)
+    rusty_module(enemy${n} ja ENEMY${n}.COM ${TM_OVERLAY})
+endforeach()
 set(GAME_DIRS --game-dir "ja=${RUSTY_GAME_JA}")
 
 # English translation: the 18 code files the patch changes (same function addresses as the Japanese files, so the
@@ -153,6 +171,7 @@ set(LINK_TABLE "${GEN}/link.c")
 add_custom_command(
     OUTPUT "${LINK_TABLE}"
     COMMAND "${RUSTY_PYTHON}" "${RECOMP}/link.py" ${RUSTY_MODULES} ${GAME_DIRS} --out "${LINK_TABLE}"
+        --driver "PDR.COM" --driver "PPSDRV.COM" --driver "PMDB2.COM" --startup "CLABLOGO.EXE"
     DEPENDS "${RECOMP}/link.py" "${RECOMP}/hashing.py"
     COMMENT "Writing the module link table"
     VERBATIM)
@@ -186,7 +205,7 @@ target_compile_options(rusty_game PRIVATE ${C_OPTIONS})
 
 set(RUNTIME_SOURCES
     runtime/rt.c runtime/interp.c runtime/dos.c runtime/disk.c runtime/roms.c runtime/exepack.c runtime/console.c
-    runtime/input.c runtime/cheats.c runtime/state.c runtime/pc98.c runtime/bios.c runtime/video.c runtime/display.c
+    runtime/input.c runtime/cheats.c runtime/state.c runtime/pc98.c runtime/mpu_pc98.c runtime/bios.c runtime/video.c runtime/display.c runtime/filters.c
     runtime/platform.c runtime/main.c)
 
 # rusty_runtime(<target> [SDL]): the runtime as a static library, headless or with the SDL3 window.
@@ -202,8 +221,10 @@ function(rusty_runtime target)
         $<$<BOOL:${WIN32}>:__USE_MINGW_ANSI_STDIO=1> RUSTY_VERSION="${PROJECT_VERSION}")
     target_compile_options(${target} PRIVATE ${C_OPTIONS})
     target_link_libraries(${target} PUBLIC rusty_sound)
-    if(NOT WIN32)
-        target_link_libraries(${target} PUBLIC m)
+    if(WIN32)
+        target_link_libraries(${target} PUBLIC winmm) # MPU-PC98 MIDI In/Out
+    else()
+        target_link_libraries(${target} PUBLIC m pthread)
     endif()
     if(R_SDL)
         target_compile_definitions(${target} PRIVATE RUSTY_SDL)
@@ -223,13 +244,13 @@ rusty_runtime(rusty_runtime_headless)
 set(PROGRAM_RESOURCES "")
 if(WIN32)
     set(VERSION_NUMBERS "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
-    configure_file(packaging/rusty.rc.in "${CMAKE_BINARY_DIR}/rusty.rc" @ONLY)
-    set(PROGRAM_RESOURCES "${CMAKE_BINARY_DIR}/rusty.rc")
+    configure_file(packaging/tmix.rc.in "${CMAKE_BINARY_DIR}/tmix.rc" @ONLY)
+    set(PROGRAM_RESOURCES "${CMAKE_BINARY_DIR}/tmix.rc")
 endif()
-add_executable(rusty_headless $<TARGET_OBJECTS:rusty_game> ${PROGRAM_RESOURCES})
-target_link_libraries(rusty_headless PRIVATE rusty_runtime_headless)
-set_target_properties(rusty_headless PROPERTIES LINKER_LANGUAGE CXX)
-set(PROGRAMS rusty_headless)
+add_executable(tmix_headless $<TARGET_OBJECTS:rusty_game> ${PROGRAM_RESOURCES})
+target_link_libraries(tmix_headless PRIVATE rusty_runtime_headless)
+set_target_properties(tmix_headless PROPERTIES LINKER_LANGUAGE CXX)
+set(PROGRAMS tmix_headless)
 
 # The window program: SDL3 and the shaders of the GPU output (GLSL -> SPIR-V as C arrays).
 find_package(SDL3 CONFIG)
@@ -248,18 +269,21 @@ if(SDL3_FOUND AND GLSLC)
     endforeach()
     add_custom_target(rusty_shaders DEPENDS ${SHADER_OUTPUTS})
     rusty_runtime(rusty_runtime_sdl SDL)
-    add_executable(rusty $<TARGET_OBJECTS:rusty_game> ${PROGRAM_RESOURCES})
-    target_link_libraries(rusty PRIVATE rusty_runtime_sdl)
-    set_target_properties(rusty PROPERTIES LINKER_LANGUAGE CXX)
+    add_executable(tmix $<TARGET_OBJECTS:rusty_game> ${PROGRAM_RESOURCES})
+    target_link_libraries(tmix PRIVATE rusty_runtime_sdl)
+    set_target_properties(tmix PROPERTIES LINKER_LANGUAGE CXX)
     if(WIN32)
         # A GUI program (no console window); SDL_main provides WinMain. WinMain is in the runtime archive, but MinGW's
         # startup library (linked last) is what needs it.
-        set_target_properties(rusty PROPERTIES WIN32_EXECUTABLE TRUE)
-        target_link_options(rusty PRIVATE -Wl,-u,WinMain)
+        # BUG 3 FIX: Zig's `zig cc` ignores -mwindows (the flag CMake adds for
+        # WIN32_EXECUTABLE), so the exe stayed subsystem:console. Pass the
+        # subsystem explicitly to the linker so Windows creates no console.
+        set_target_properties(tmix PROPERTIES WIN32_EXECUTABLE TRUE)
+        target_link_options(tmix PRIVATE -Wl,-u,WinMain -Wl,--subsystem,windows)
     endif()
-    list(APPEND PROGRAMS rusty)
+    list(APPEND PROGRAMS tmix)
 else()
-    message(WARNING "SDL3 or glslc not found: only rusty_headless is built")
+    message(WARNING "SDL3 or glslc not found: only tmix_headless is built")
 endif()
 
 if(RUSTY_RELEASE)
@@ -277,8 +301,8 @@ endif()
 # Release package (distribution model A): the window program, libSDL3 in lib/, README.txt, portable.txt (portable
 # mode: saves next to the program), LICENSE (MIT, this project) and licenses/ (ymfm BSD-3-Clause, compiled in; SDL3
 # zlib, bundled). No game data and no ROMs.
-if(TARGET rusty)
-    install(TARGETS rusty DESTINATION .)
+if(TARGET tmix)
+    install(TARGETS tmix DESTINATION .)
     get_target_property(SDL_LIBRARY SDL3::SDL3-shared LOCATION)
     file(REAL_PATH "${SDL_LIBRARY}" SDL_LIBRARY)
     if(WIN32)
@@ -310,7 +334,7 @@ if(TARGET rusty)
     else()
         set(CPACK_GENERATOR TGZ)
     endif()
-    set(CPACK_PACKAGE_FILE_NAME "rusty-${PROJECT_VERSION}-${RUSTY_PLATFORM}")
+    set(CPACK_PACKAGE_FILE_NAME "tmix-${PROJECT_VERSION}-${RUSTY_PLATFORM}")
     set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
     set(CPACK_STRIP_FILES ON)
     include(CPack)

@@ -226,7 +226,7 @@ static int portable_dir(char *dir, size_t size)
 
 /* The folder for the files the runtime writes: build/recomp (dev builds, run from the project root). A release
  * build uses <program folder>/save/<ja|en> in portable mode, else the user data folder ($XDG_DATA_HOME or
- * ~/.local/share)/rusty/<ja|en>; one folder per game version. */
+ * ~/.local/share)/<program>/<ja|en>; one folder per game version. */
 const char *dos_user_dir(void)
 {
 #ifdef RUSTY_RELEASE
@@ -234,7 +234,7 @@ const char *dos_user_dir(void)
     if (!dir[0] && !portable_dir(dir, sizeof(dir))) {
         char base[400];
         platform_user_data_folder(base, sizeof(base));
-        snprintf(dir, sizeof(dir), "%s/rusty/%s", base, rt_game_version_tag());
+        snprintf(dir, sizeof(dir), "%s/" RETRO_PROGRAM_NAME "/%s", base, rt_game_version_tag());
         make_dirs(dir);
     }
     return dir;
@@ -635,7 +635,7 @@ static int run_loaded(Cpu *c, size_t size, const char *name, const char *tail)
     if (exe) {
         load_seg = (uint16_t)(psp + 0x10);
         memcpy(c->mem + rt_linear(load_seg, 0), data + (size_t)header_paragraphs * 16, image_size);
-        module = rt_find_module(c, load_seg);
+        module = rt_find_module(c, load_seg, name);
         uint16_t relocations = header_word(data, 6), relocation_offset = header_word(data, 0x18);
         for (uint16_t i = 0; i < relocations; i++) {
             uint16_t offset = header_word(data, (size_t)relocation_offset + i * 4u);
@@ -649,7 +649,7 @@ static int run_loaded(Cpu *c, size_t size, const char *name, const char *tail)
     } else {
         load_seg = psp;
         memcpy(c->mem + rt_linear(psp, 0x100), data, size < 0xFF00 ? size : 0xFF00);
-        module = rt_find_module(c, load_seg);
+        module = rt_find_module(c, load_seg, name);
         cs = ss = psp;
         ip = 0x100;
         sp = 0xFFFE;
@@ -689,6 +689,7 @@ static int run_loaded(Cpu *c, size_t size, const char *name, const char *tail)
     int code = run->code;
     current_psp = parent;
     if (code & 0x300) {
+        rt_log("driver resident: %s (PSP %04x)", name, psp);
         int kept = find_block(psp);
         uint16_t size = kept >= 0 ? blocks[kept].paragraphs : 0;
         uint16_t module_size = (uint16_t)(size - (load_seg - psp));

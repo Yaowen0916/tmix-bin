@@ -1,0 +1,18 @@
+# Names for TM.EXE (EXEPACK removed). Address = segment:offset in the file image (code segment 0000, data 0885).
+# kind: func (create/rename function, plate comment), label (code label), data (data label, EOL comment).
+# "(guess)" in a comment marks a name that is not confirmed yet.
+# address	kind	name	comment
+0000:0000	func	entry_main	Program start: parse command line, init, title menu, main loop. (TMix, cf. Rusty JO.EXE entry_main)
+0000:0566	func	main_loop	One frame: story/objects/enemies/player logic, stage transition check, end_frame, speed wait. (guess)
+0000:11e8	func	parse_decimal	Parse a decimal number at DS:SI (command line). CF=1 if no digit. (cf. Rusty parse_decimal)
+0000:1213	func	copy_protection_check	Key sector read INT 1Bh AH=56h (cylinder 40, sector ID F7h). (cf. Rusty copy_protection_check)
+0000:1b10	func	grp_call	Call graphics driver function AX: far call through the entry table of GRPEGC/GRPGDC at segment 7328. (cf. Rusty grp_call)
+0000:53b6	func	draw_object	Draw one object; drawing differs by selected girl [393E]. (guess)
+0000:75d7	func	char_stage_select_menu	Character select ([393E] 0-2, 3 girls) then stage select ([393D] up to 9, 10 stages); voice 35h on change, 27h on confirm. (guess)
+0000:7496	func	entry_main_tail	Entry continuation: SS/SP/DS setup, init flags, title menu, main loop. (guess)
+0000:0d4b	func	load_girl_data	Load per-girl data tables at CC09/CC0F and CC63/CC69 via tm_2330. (guess)
+0000:8323	func	load_sprites	Service 0Eh handler: load sprites. (guess)
+0000:82e0	func	play_voice	Play voice/sound effect via INT 63h/INT 60h; checks [394D] (no driver = no-op). (guess)
+0000:09a4	func	two_frame_anim	Two-frame animation toggle: inc [393C], and 1. (guess)
+0000:7cac	func	service_dispatch	Service dispatch: 86 entries 00h-55h, table at CS:7C00.
+0000:5d82	func	enemy_service_dispatch	Enemy service dispatch: 73 entries 00h-48h, table at CS:5CF0.

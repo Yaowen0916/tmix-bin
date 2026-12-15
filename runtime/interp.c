@@ -297,6 +297,22 @@ void rt_interpret(Cpu *c, uint16_t ip)
     const RtModule *entry_module = c->module;
     uint16_t entry_load = c->load_seg;
     for (;;) {
+        if (c->cs == 0) {
+            /* Interpreted code landed on the null address (TMix exit
+             * tail-play: the stopped sound driver's handler returns/chains
+             * through a cleared vector). The default BIOS handler there
+             * just returns; do the same instead of interpreting the
+             * vector table as code. */
+            static int logged;
+            if (!logged) {
+                logged = 1;
+                rt_log("interpreted code reached 0000:%04x from %s: simulating default-handler return",
+                       ip, entry_module ? entry_module->name : "unknown code");
+            }
+            c->ret_ip = 0xFFFE;
+            c->ret_cs = 0;
+            return;
+        }
         Decode d = {.ip = ip};
         uint16_t start = ip;
         uint8_t op;

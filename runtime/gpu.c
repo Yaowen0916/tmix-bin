@@ -3,11 +3,17 @@
  * the font (FONT.ROM with the user-defined glyphs) is uploaded again only when the program changed a glyph.
  * Pass 1 (decode.frag) makes the 640x400 frame in a texture, with the same result as video_render(). Pass 2
  * (present.frag) scales it into the window, letterboxed.
- * RUSTY_FILTER = sharp (default) / nearest / scanlines. RUSTY_ASPECT = 16:10 (default, square pixels) / 4:3.
+ * RUSTY_FILTER = sharp (default) / original / nearest / scanlines / xbrz / hqx / supereagle / crt /
+ * scalefx; RETRO_CRT_SCAN/CURVE/MASK/GLOW/VIGNETTE
+ * parameterise the CRT mode (filters.h crt_params, defaults 60/30/on/on/on). gpu_set_filter() switches
+ * one of the F10 filter-cycle modes (filters.h), which the shader mirrors from the CPU filters.
+ * Aspect is fixed 4:3 (STRICT 4:3 RULE 2026-12-15; 16:10 retired). The host pause (P) is
+ * drawn by the present shader; messages go to the window title (display.c).
  * RUSTY_GPU_CHECK=<frames>: every <frames> frames read the decoded frame back and compare it with video_render();
  * the differences are logged ("gpu check"). With RUSTY_HEADLESS the check runs without a window. */
 #include "gpu.h"
 
+#include "filters.h"
 #include "rt.h"
 
 #include <stdlib.h>
@@ -37,6 +43,8 @@ typedef struct {
 typedef struct {
     float viewport[4];
     float settings[4];
+    float crt[4];         /* scan 0-1, curve 0-1, mask on/off, glow on/off */
+    float crt_toggles[4]; /* vignette on/off, 0, 0, 0 */
 } PresentParams;
 
 static SDL_GPUDevice *device;
@@ -51,7 +59,6 @@ static SDL_GPUTransferBuffer *check_download;
 static SDL_GPUTexture *frame_texture;
 static SDL_GPUSampler *sampler;
 static int filter_mode = 1;
-static float aspect = 16.0f / 10.0f;
 static long check_every;
 static long frame_count;
 static uint32_t font_version;
@@ -104,14 +111,44 @@ static void upload_font(SDL_GPUCopyPass *copy, const VideoState *state)
     font_uploaded = 1;
 }
 
+void gpu_set_filter(int mode)
+{
+    /* FILTER_* mode -> present.frag mode. FILTER_NONE is sharp bilinear (1), not nearest (0): at
+     * 4:3 the 400 lines stretch to 480 and nearest would make uneven rows, sharp evens them out
+     * while staying crisp at integer scales (the CPU path uses linear for the same reason).
+     * RUSTY_FILTER=nearest / scanlines (0 / 2) stay available until the first F10 press. */
+    static const int shader_modes[FILTER_COUNT] = {1, 3, 4, 5, 6, 7};
+    if (mode >= 0 && mode < FILTER_COUNT) filter_mode = shader_modes[mode];
+}
+
 static void read_settings(void)
 {
     const char *filter = getenv("RUSTY_FILTER");
     if (filter && strcmp(filter, "nearest") == 0) filter_mode = 0;
+    if (filter && strcmp(filter, "sharp") == 0) filter_mode = 1;
+    if (filter && strcmp(filter, "original") == 0) filter_mode = 1;
     if (filter && strcmp(filter, "scanlines") == 0) filter_mode = 2;
-    const char *ratio = getenv("RUSTY_ASPECT");
-    if (ratio && strcmp(ratio, "4:3") == 0) aspect = 4.0f / 3.0f;
+    if (filter && strcmp(filter, "xbrz") == 0) filter_mode = 3;
+    if (filter && strcmp(filter, "hqx") == 0) filter_mode = 4;
+    if (filter && strcmp(filter, "supereagle") == 0) filter_mode = 5;
+    if (filter && strcmp(filter, "crt") == 0) filter_mode = 6;
+    if (filter && strcmp(filter, "scalefx") == 0) filter_mode = 7;
+    /* STRICT 4:3 RULE: RUSTY_ASPECT / 16:10 retired, ignored. */
     if (getenv("RUSTY_GPU_CHECK")) check_every = atol(getenv("RUSTY_GPU_CHECK"));
+}
+
+/* A failed gpu_init must hand the window back: it used to return 0 after claiming the window
+ * for the GPU device, so the CPU renderer fallback then failed on the claimed window and
+ * display_init returned before opening audio (silent game). Release and destroy everything. */
+static int gpu_init_failed(SDL_Window *window)
+{
+    if (window && device) SDL_ReleaseWindowFromGPUDevice(device, window);
+    if (device) SDL_DestroyGPUDevice(device);
+    device = 0;
+    target_window = 0;
+    decode_pipeline = 0;
+    present_pipeline = 0;
+    return 0;
 }
 
 int gpu_init(SDL_Window *window)
@@ -130,9 +167,20 @@ int gpu_init(SDL_Window *window)
             return 0;
         }
         target_window = window;
-        if (SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
-            SDL_SetGPUSwapchainParameters(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_MAILBOX);
+        /* No vsync wait, for the same reason as the CPU renderer (display.c BUG 4): the game is
+         * paced to 56.42 Hz by the audio queue, and a 60 Hz swapchain wait fights that pacing.
+         * IMMEDIATE if the driver offers it, else MAILBOX (also non-blocking), else the default. */
+        SDL_GPUPresentMode present_mode = SDL_GPU_PRESENTMODE_VSYNC;
+        if (SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
+            present_mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
+        } else if (SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
+            present_mode = SDL_GPU_PRESENTMODE_MAILBOX;
         }
+        if (present_mode != SDL_GPU_PRESENTMODE_VSYNC) {
+            SDL_SetGPUSwapchainParameters(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, present_mode);
+        }
+        rt_log("gpu: present mode %s", present_mode == SDL_GPU_PRESENTMODE_IMMEDIATE ? "immediate"
+                                       : present_mode == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "vsync");
     }
     SDL_GPUShader *decode = create_shader(decode_frag, sizeof(decode_frag), SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 2, 1);
     decode_pipeline = create_pipeline(decode, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
@@ -140,7 +188,10 @@ int gpu_init(SDL_Window *window)
         SDL_GPUShader *present = create_shader(present_frag, sizeof(present_frag), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1);
         present_pipeline = create_pipeline(present, SDL_GetGPUSwapchainTextureFormat(device, window));
     }
-    if (!decode_pipeline || (window && !present_pipeline)) return 0;
+    if (!decode_pipeline || (window && !present_pipeline)) {
+        rt_log("gpu: pipeline: %s", SDL_GetError());
+        return gpu_init_failed(window);
+    }
 
     SDL_GPUTextureCreateInfo texture_info = {0};
     texture_info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -176,7 +227,7 @@ int gpu_init(SDL_Window *window)
     int check_ready = check_every <= 0 || check_download;
     if (!frame_texture || !frame_buffer || !frame_upload || !font_buffer || !font_upload || !sampler || !check_ready) {
         rt_log("gpu: resources: %s", SDL_GetError());
-        return 0;
+        return gpu_init_failed(window);
     }
     rt_log("gpu: %s, %s", SDL_GetGPUDeviceDriver(device), window ? "window" : "no window (check only)");
     return 1;
@@ -228,20 +279,26 @@ static void decode_pass(SDL_GPUCommandBuffer *commands)
 
 static void present_pass(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *swapchain, Uint32 width, Uint32 height)
 {
-    float scale_w = (float)width;
-    float scale_h = scale_w / aspect;
-    if (scale_h > (float)height) {
-        scale_h = (float)height;
-        scale_w = scale_h * aspect;
-    }
-    SDL_GPUViewport viewport = {((float)width - scale_w) / 2, ((float)height - scale_h) / 2, scale_w, scale_h, 0, 1};
-    viewport.x = SDL_floorf(viewport.x);
-    viewport.y = SDL_floorf(viewport.y);
-    PresentParams params = {{viewport.x, viewport.y, viewport.w, viewport.h}, {WIDTH, HEIGHT, (float)filter_mode, 0}};
+    /* STRICT 4:3 RULE: integer viewport fitted inside the swapchain,
+     * centred; the clear colour fills the side bars solid coffee 26,17,11 (RetroDOS). The
+     * 640x400 source is stretched into this 4:3 viewport (non-square
+     * pixels, as on a PC-98 CRT) -- never stretched to fill 16:9 and
+     * never shrunk with bars on all four sides. */
+    int num = 4, den = 3;
+    int vw = (int)width, vh = vw * den / num;
+    if (vh > (int)height) { vh = (int)height; vw = vh * num / den; }
+    SDL_GPUViewport viewport = {(float)(((int)width - vw) / 2),
+                                (float)(((int)height - vh) / 2),
+                                (float)vw, (float)vh, 0, 1};
+    const CrtParams *crt = crt_params();
+    PresentParams params = {{viewport.x, viewport.y, viewport.w, viewport.h},
+                            {WIDTH, HEIGHT, (float)filter_mode, display_pause_shown() ? 1.0f : 0.0f},
+                            {crt->scan / 100.0f, crt->curve / 100.0f, (float)crt->mask, (float)crt->glow},
+                            {(float)crt->vignette, 0.0f, 0.0f, 0.0f}};
     SDL_PushGPUFragmentUniformData(commands, 0, &params, sizeof(params));
     SDL_GPUColorTargetInfo target = {0};
     target.texture = swapchain;
-    target.clear_color = (SDL_FColor){0, 0, 0, 1};
+    target.clear_color = (SDL_FColor){26.0f / 255.0f, 17.0f / 255.0f, 11.0f / 255.0f, 1}; /* coffee side bars */
     target.load_op = SDL_GPU_LOADOP_CLEAR;
     target.store_op = SDL_GPU_STOREOP_STORE;
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &target, 1, 0);

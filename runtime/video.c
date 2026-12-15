@@ -606,6 +606,15 @@ const uint8_t *video_render(void)
     int rows = lines_400 ? 400 : 200;
     int first_lines = area_lines(0);
     if (first_lines == 0) first_lines = rows;
+    /* BUG 4 FIX: precompute the 16 palette colours as bytes once per frame
+     * instead of multiplying palette[color][*] * 17 for every one of the
+     * 256,000 pixels (3 multiplies per pixel). */
+    uint8_t pal_rgb[16][3];
+    for (int i = 0; i < 16; i++) {
+        pal_rgb[i][0] = (uint8_t)(palette[i][0] * 17);
+        pal_rgb[i][1] = (uint8_t)(palette[i][1] * 17);
+        pal_rgb[i][2] = (uint8_t)(palette[i][2] * 17);
+    }
     for (int y = 0; y < 400; y++) {
         int source_row = lines_400 ? y : y / 2;
         uint32_t row_offset;
@@ -624,9 +633,9 @@ const uint8_t *video_render(void)
                 if (!graphics_on || source_row >= rows) {
                     pixel[0] = pixel[1] = pixel[2] = 0;
                 } else {
-                    pixel[0] = (uint8_t)(palette[color][0] * 17);
-                    pixel[1] = (uint8_t)(palette[color][1] * 17);
-                    pixel[2] = (uint8_t)(palette[color][2] * 17);
+                    pixel[0] = pal_rgb[color][0];
+                    pixel[1] = pal_rgb[color][1];
+                    pixel[2] = pal_rgb[color][2];
                 }
             }
         }
